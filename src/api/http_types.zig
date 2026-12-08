@@ -6,6 +6,10 @@ pub const request_timeout_ms: []const u8 = "5000";
 pub const request_timeout_ms_value: u64 = 5000;
 pub const child_process_timeout_ms: []const u8 = "7000";
 pub const child_process_timeout_ms_value: u64 = 7000;
+// A token request may be slow to answer after the server accepted it. Losing
+// that answer costs a login, so only the connection phase keeps the short limit.
+pub const token_request_timeout_secs: []const u8 = "20";
+pub const token_child_process_timeout_ms_value: u64 = 23000;
 pub const user_agent: []const u8 = "codex-auth/" ++ version.app_version;
 pub const curl_requirement_hint = "curl is required for API-backed refresh. Install curl or use --skip-api.";
 

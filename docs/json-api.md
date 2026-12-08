@@ -49,6 +49,8 @@ shortcut and is rejected when combined with `--json`.
   "active": true,
   "created_at": 1730000000,
   "last_used_at": 1730001000,
+  "access_token_expires_at": 1730860000,
+  "credential_refresh_error": null,
   "usage": {
     "source": "cache",
     "updated_at": 1730002000,
@@ -78,6 +80,13 @@ shortcut and is rejected when combined with `--json`.
 `account_key` is stable and should be used for switch/remove calls. `number` is
 an ephemeral display selector valid only for the ordering returned by the
 current invocation. Empty aliases and account names are `null`.
+
+`access_token_expires_at` is the stored access token's expiry as a Unix timestamp.
+`credential_refresh_error` names a current renewal problem, independent of whether
+usage could be read: `RefreshTransient` and `RefreshProtocolFailure` are retried,
+while `RefreshLoginRequired` and `RefreshUncertain` need a new login. Both fields
+are `null` when the invocation did not check the credential. They are fork fields;
+upstream uses the same name for the first one.
 
 `plan` is already normalized by the CLI. Important mappings are:
 

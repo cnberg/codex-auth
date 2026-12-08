@@ -75,6 +75,9 @@ pub const AccountView = struct {
     active: bool,
     created_at: i64,
     last_used_at: ?i64,
+    access_token_expires_at: ?i64 = null,
+    /// Static error name; null when no renewal problem is known.
+    credential_refresh_error: ?[]const u8 = null,
     usage: UsageView,
 
     pub fn deinit(self: *AccountView, allocator: std.mem.Allocator) void {
@@ -280,6 +283,8 @@ fn buildAccountView(
         .active = isActive(reg, account_idx),
         .created_at = rec.created_at,
         .last_used_at = rec.last_used_at,
+        .access_token_expires_at = if (outcome) |value| value.credential.expires_at else null,
+        .credential_refresh_error = if (outcome) |value| value.credential.refresh_error else null,
         .usage = usage,
     };
 }

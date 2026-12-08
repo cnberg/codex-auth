@@ -48,7 +48,9 @@ if kind=='oauth':
   deadline=time.monotonic()+5
   while not (root/'release-response').exists() and time.monotonic()<deadline:time.sleep(0.01)
   if not (root/'release-response').exists():sys.exit(28)
- if mode in ('timeout','forced-timeout'):sys.exit(28)
+ if mode=='unsent':print('\nappconnect=0.000000',file=sys.stderr);print('\n000',end='');sys.exit(28)
+ if mode=='login-required':reply({'error':{'code':'refresh_token_reused'}},401);sys.exit(0)
+ if mode in ('timeout','forced-timeout'):print('\nappconnect=0.412000',file=sys.stderr);print('\n000',end='');sys.exit(28)
  if mode=='concurrent':time.sleep(0.3)
  if mode=='persistence':os.chmod(Path(os.environ['CODEX_HOME'])/'accounts',0o500)
  reply(json.loads((root/'response.json').read_text()));sys.exit(0)
@@ -90,15 +92,22 @@ class RefreshCliTests(unittest.TestCase):
                         PATH=str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
         self.seed()
 
-    def seed(self, fresh=False):
+    def seed(self, fresh=False, lifetime=None, active=False):
+        """Stored accounts are refreshed by this tool; the active one by native Codex."""
         now = int(time.time())
-        old_access = token(now + 86400 if fresh else now - 60)
+        if lifetime is None:
+            lifetime = 9 * 86400 if fresh else -60
+        old_access = token(now + lifetime)
+        self.expires_at = now + lifetime
         self.auth = {"auth_mode": "chatgpt", "tokens": {
             "access_token": old_access, "id_token": token(now + 86400),
             "refresh_token": "synthetic-old", "account_id": ACCOUNT_ID,
         }, "last_refresh": "2026-01-01T00:00:00Z"}
         self.snapshot.write_text(json.dumps(self.auth))
-        (self.home / "auth.json").write_text(json.dumps(self.auth))
+        if active:
+            (self.home / "auth.json").write_text(json.dumps(self.auth))
+        else:
+            (self.home / "auth.json").unlink(missing_ok=True)
         (self.root / "old-token").write_text(old_access)
         (self.root / "response.json").write_text(json.dumps({
             "access_token": token(now + 864000), "refresh_token": "synthetic-rotated",
@@ -110,7 +119,7 @@ class RefreshCliTests(unittest.TestCase):
                   "created_at": now, "last_used_at": None, "last_usage": None,
                   "last_usage_at": None, "last_local_rollout": None}
         (self.accounts / "registry.json").write_text(json.dumps({
-            "schema_version": 4, "active_account_key": KEY,
+            "schema_version": 4, "active_account_key": KEY if active else None,
             "previous_active_account_key": None, "accounts": [record],
         }))
 
@@ -141,7 +150,7 @@ class RefreshCliTests(unittest.TestCase):
         self.fail("timed out waiting for synthetic operation")
 
     def test_sync_waits_for_publication_and_reads_the_new_native_auth(self):
-        self.seed(fresh=True)
+        self.seed(fresh=True, active=True)
         with (self.accounts / ".credentials.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             process = self.start_cli("list", "--skip-api", "--json")
@@ -174,16 +183,10 @@ class RefreshCliTests(unittest.TestCase):
         self.env["REFRESH_TEST_MODE"] = "success"
         recovered = self.run_cli("list", "--json")
         self.assertEqual(recovered.returncode, 0, recovered.stderr)
-        for path in [self.snapshot, self.home / "auth.json"]:
-            self.assertEqual(json.loads(path.read_text())["tokens"]["refresh_token"], "synthetic-rotated")
+        self.assertEqual(self.refresh_token(), "synthetic-rotated")
         self.assertEqual(len(self.events("oauth")), 1)
 
     def test_account_activated_during_refresh_receives_the_new_credential(self):
-        (self.home / "auth.json").unlink()
-        registry_path = self.accounts / "registry.json"
-        registry = json.loads(registry_path.read_text())
-        registry["active_account_key"] = None
-        registry_path.write_text(json.dumps(registry))
         self.env["REFRESH_TEST_MODE"] = "held-response"
         process = self.start_cli("list", "--json")
         self.wait_until(lambda: len(self.events("oauth")) == 1)
@@ -196,11 +199,6 @@ class RefreshCliTests(unittest.TestCase):
         self.assertEqual(len(self.events("oauth")), 1)
 
     def test_new_user_import_waits_for_refresh_and_is_preserved(self):
-        (self.home / "auth.json").unlink()
-        registry_path = self.accounts / "registry.json"
-        registry = json.loads(registry_path.read_text())
-        registry["active_account_key"] = None
-        registry_path.write_text(json.dumps(registry))
         self.env["REFRESH_TEST_MODE"] = "held-response"
         refreshing = self.start_cli("list", "--json")
         self.wait_until(lambda: len(self.events("oauth")) == 1)
@@ -221,8 +219,7 @@ class RefreshCliTests(unittest.TestCase):
         result = self.run_cli("list", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.events("oauth")), 1)
-        for path in [self.snapshot, self.home / "auth.json"]:
-            self.assertEqual(json.loads(path.read_text())["tokens"]["refresh_token"], "synthetic-rotated")
+        self.assertEqual(self.refresh_token(), "synthetic-rotated")
         self.assertFalse(list(self.accounts.glob("*.refresh-state.json")))
 
     def test_timeout_is_not_retried_by_a_later_invocation(self):
@@ -234,12 +231,11 @@ class RefreshCliTests(unittest.TestCase):
             self.assertEqual(refresh["error_code"], "RefreshUncertain")
         self.assertEqual(len(self.events("oauth")), 1)
 
-    def test_server_failure_blocks_switch_without_activating_old_auth(self):
+    def test_server_failure_blocks_switch_to_an_expired_account(self):
         self.env["REFRESH_TEST_MODE"] = "server-failure"
-        before = (self.home / "auth.json").read_text()
         result = self.run_cli("switch", EMAIL, "--json")
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual((self.home / "auth.json").read_text(), before)
+        self.assertFalse((self.home / "auth.json").exists())
         self.assertEqual(len(self.events("oauth")), 1)
 
     def test_replay_transport_failure_remains_an_error(self):
@@ -261,18 +257,104 @@ class RefreshCliTests(unittest.TestCase):
         self.assertEqual(refresh["error_code"], "RefreshUncertain")
         self.assertEqual(len(self.events("oauth")), 1)
 
-    def test_partial_save_blocks_switch_and_preserves_recovery(self):
+    def test_failed_save_blocks_switch(self):
         self.env["REFRESH_TEST_MODE"] = "persistence"
         result = self.run_cli("switch", EMAIL, "--json")
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(json.loads((self.home / "auth.json").read_text())["tokens"]["refresh_token"], "synthetic-rotated")
-        self.accounts.chmod(0o700)
-        self.env["REFRESH_TEST_MODE"] = "success"
-        recovered = self.run_cli("list", "--json")
-        self.assertEqual(recovered.returncode, 0, recovered.stderr)
-        self.assertEqual(json.loads(self.snapshot.read_text())["tokens"]["refresh_token"], "synthetic-rotated")
+        self.assertFalse((self.home / "auth.json").exists())
+        self.assertEqual(len(self.events("oauth")), 1)
+
+    def account(self, *args):
+        result = self.run_cli("list", "--json", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)["accounts"][0]
+
+    def refresh_token(self):
+        return json.loads(self.snapshot.read_text())["tokens"]["refresh_token"]
+
+    def age_retry(self):
+        """Move a recorded retry time into the past instead of waiting for it."""
+        path, = self.accounts.glob("*.refresh-retry.json")
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), retry_at=1)))
+
+    def test_stored_account_refreshes_days_before_expiry(self):
+        self.seed(lifetime=4 * 86400)
+        account = self.account()
+        self.assertEqual(account["usage"]["refresh"]["status"], "ok")
+        self.assertIsNone(account["credential_refresh_error"])
+        self.assertGreater(account["access_token_expires_at"], self.expires_at)
+        self.assertEqual(self.refresh_token(), "synthetic-rotated")
+        self.seed(lifetime=6 * 86400)
+        self.assertEqual(self.account()["access_token_expires_at"], self.expires_at)
+        self.assertEqual(len(self.events("oauth")), 1)
+
+    def test_unsent_request_keeps_usage_readable_and_retries_later(self):
+        self.seed(lifetime=4 * 86400)
+        self.env["REFRESH_TEST_MODE"] = "unsent"
+        for _ in range(2):  # The second poll is inside the retry delay.
+            account = self.account()
+            self.assertEqual(account["usage"]["refresh"]["status"], "ok")
+            self.assertEqual(account["credential_refresh_error"], "RefreshTransient")
+            self.assertEqual(account["access_token_expires_at"], self.expires_at)
         self.assertEqual(len(self.events("oauth")), 1)
         self.assertFalse(list(self.accounts.glob("*.refresh-state.json")))
+        self.age_retry()
+        self.env["REFRESH_TEST_MODE"] = "success"
+        self.assertIsNone(self.account()["credential_refresh_error"])
+        self.assertEqual(self.refresh_token(), "synthetic-rotated")
+        self.assertFalse(list(self.accounts.glob("*.refresh-retry.json")))
+
+    def test_unsent_request_on_an_expired_token_is_transient_not_locked(self):
+        self.env["REFRESH_TEST_MODE"] = "unsent"
+        self.assertEqual(self.account()["usage"]["refresh"]["error_code"], "RefreshTransient")
+        # An explicit switch does not wait for the background retry delay.
+        self.env["REFRESH_TEST_MODE"] = "success"
+        result = self.run_cli("switch", EMAIL, "--json")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads((self.home / "auth.json").read_text())["tokens"]["refresh_token"], "synthetic-rotated")
+
+    def test_server_failure_is_retried_later(self):
+        self.seed(lifetime=4 * 86400)
+        self.env["REFRESH_TEST_MODE"] = "server-failure"
+        self.assertEqual(self.account()["credential_refresh_error"], "RefreshTransient")
+        self.assertFalse(list(self.accounts.glob("*.refresh-state.json")))
+
+    def test_ambiguous_result_keeps_the_valid_token_usable(self):
+        self.seed(lifetime=4 * 86400)
+        self.env["REFRESH_TEST_MODE"] = "timeout"
+        for _ in range(2):
+            account = self.account()
+            self.assertEqual(account["usage"]["refresh"]["status"], "ok")
+            self.assertEqual(account["credential_refresh_error"], "RefreshUncertain")
+        result = self.run_cli("switch", EMAIL, "--json")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.events("oauth")), 1, "an ambiguous token was sent twice")
+
+    def test_login_required_is_remembered_until_the_credential_changes(self):
+        self.seed(lifetime=4 * 86400)
+        self.env["REFRESH_TEST_MODE"] = "login-required"
+        for _ in range(2):
+            account = self.account()
+            self.assertEqual(account["usage"]["refresh"]["status"], "ok")
+            self.assertEqual(account["credential_refresh_error"], "RefreshLoginRequired")
+        self.assertEqual(len(self.events("oauth")), 1)
+        self.auth["tokens"]["refresh_token"] = "synthetic-user-login"
+        self.snapshot.write_text(json.dumps(self.auth))
+        self.env["REFRESH_TEST_MODE"] = "success"
+        self.assertIsNone(self.account()["credential_refresh_error"])
+        self.assertEqual(self.refresh_token(), "synthetic-rotated")
+
+    def test_active_account_is_left_to_native_codex(self):
+        for lifetime in (4 * 86400, -60):
+            self.seed(lifetime=lifetime, active=True)
+            before = (self.home / "auth.json").read_text()
+            self.account()
+            self.assertEqual((self.home / "auth.json").read_text(), before)
+        self.env["REFRESH_TEST_MODE"] = "replay-failure"  # The usage API rejects the token.
+        self.seed(fresh=True, active=True)
+        refresh = self.account()["usage"]["refresh"]
+        self.assertEqual((refresh["http_status"], refresh["error_code"]), (401, "token_expired"))
+        self.assertEqual(len(self.events("oauth")), 0)
 
     def test_concurrent_expired_usage_replays_for_both_callers(self):
         self.seed(fresh=True)

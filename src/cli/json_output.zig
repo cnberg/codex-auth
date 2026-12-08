@@ -172,6 +172,10 @@ fn writeAccount(jw: *std.json.Stringify, account: *const results.AccountView) !v
     try jw.write(account.created_at);
     try jw.objectField("last_used_at");
     try jw.write(account.last_used_at);
+    try jw.objectField("access_token_expires_at");
+    try jw.write(account.access_token_expires_at);
+    try jw.objectField("credential_refresh_error");
+    try jw.write(account.credential_refresh_error);
     try jw.objectField("usage");
     try writeUsage(jw, &account.usage);
     try jw.endObject();

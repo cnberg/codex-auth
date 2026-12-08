@@ -9,15 +9,38 @@ const credential_lock = @import("../core/credential_lock.zig");
 
 pub const token_endpoint = "https://auth.openai.com/oauth/token";
 pub const client_id = "app_EMoamEEZ73f0CkXaXp7hrann";
+/// Below this remaining lifetime an access token is treated as unusable.
 pub const refresh_window_seconds: i64 = 5 * 60;
+/// Stored accounts are renewed early, so an outage costs a retry and not a login.
+pub const proactive_window_seconds: i64 = 5 * 24 * 60 * 60;
+const retry_usable_seconds: i64 = 60 * 60;
+const retry_expired_seconds: i64 = 10 * 60;
+const retry_login_seconds: i64 = 24 * 60 * 60;
 pub const fallback_max_age_seconds: i64 = 8 * 24 * 60 * 60;
 
 pub const FailureClass = enum { permanent, protocol, transient };
-pub const Outcome = enum { fresh, refreshed, reused };
+/// `native`: the active account, which only native Codex refreshes.
+pub const Outcome = enum { fresh, refreshed, reused, native };
+pub const Policy = enum {
+    /// Background polling: renew within the proactive window, honoring retry delays.
+    proactive,
+    /// The user is activating this account: renew only an unusable token, now.
+    activation,
+    /// The API rejected a token that still looks valid locally.
+    rejected,
+};
 
 const RefreshState = struct {
     source_refresh_hash: []const u8,
     auth: ?[]const u8 = null,
+};
+
+// Kept apart from RefreshState: its absence or loss only shortens a delay, and
+// earlier builds would read an unsettled state file as an ambiguous request.
+const RetryState = struct {
+    source_refresh_hash: []const u8,
+    failure: []const u8,
+    retry_at: i64,
 };
 
 pub fn classifyFailure(status: ?u16, body: []const u8) FailureClass {
@@ -57,7 +80,32 @@ fn isPermanentCode(value: []const u8) bool {
         std.mem.eql(u8, value, "refresh_token_invalidated");
 }
 
-pub fn shouldRefreshAuthData(allocator: std.mem.Allocator, data: []const u8, now_seconds: i64) bool {
+pub fn accessTokenExpiry(allocator: std.mem.Allocator, data: []const u8) ?i64 {
+    const Claims = struct { exp: i64 };
+    const Auth = struct { tokens: struct { access_token: []const u8 } };
+    const parsed = std.json.parseFromSlice(Auth, allocator, data, .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+    const payload = auth.decodeJwtPayload(allocator, parsed.value.tokens.access_token) catch return null;
+    defer allocator.free(payload);
+    const claims = std.json.parseFromSlice(Claims, allocator, payload, .{ .ignore_unknown_fields = true }) catch return null;
+    defer claims.deinit();
+    return claims.value.exp;
+}
+
+pub const StoredToken = struct { usable: bool = false, expires_at: ?i64 = null };
+
+/// Read-only view of the saved access token; independent of refresh state.
+pub fn storedToken(allocator: std.mem.Allocator, codex_home: []const u8, account_key: []const u8) StoredToken {
+    const path = registry.accountAuthPath(allocator, codex_home, account_key) catch return .{};
+    defer allocator.free(path);
+    const data = readFile(allocator, path) catch return .{};
+    defer allocator.free(data);
+    const now = std.Io.Timestamp.now(app_runtime.io(), .real).toSeconds();
+    const expires_at = accessTokenExpiry(allocator, data) orelse return .{};
+    return .{ .usable = expires_at > now +| refresh_window_seconds, .expires_at = expires_at };
+}
+
+pub fn shouldRefreshAuthData(allocator: std.mem.Allocator, data: []const u8, now_seconds: i64, window_seconds: i64) bool {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, data, .{}) catch return false;
     defer parsed.deinit();
     const obj = switch (parsed.value) {
@@ -88,7 +136,7 @@ pub fn shouldRefreshAuthData(allocator: std.mem.Allocator, data: []const u8, now
         },
         else => return fallbackStale(obj, now_seconds),
     };
-    return exp <= now_seconds +| refresh_window_seconds;
+    return exp <= now_seconds +| window_seconds;
 }
 
 fn fallbackStale(obj: std.json.ObjectMap, now_seconds: i64) bool {
@@ -101,12 +149,12 @@ fn fallbackStale(obj: std.json.ObjectMap, now_seconds: i64) bool {
     return now_seconds - refreshed >= fallback_max_age_seconds;
 }
 
-pub fn refreshAccount(allocator: std.mem.Allocator, codex_home: []const u8, account_key: []const u8, force: bool) !Outcome {
+pub fn refreshAccount(allocator: std.mem.Allocator, codex_home: []const u8, account_key: []const u8, policy: Policy) !Outcome {
     return refreshAccountWith(
         allocator,
         codex_home,
         account_key,
-        force,
+        policy,
         std.Io.Timestamp.now(app_runtime.io(), .real).toSeconds(),
         http.runPostJsonCommand,
         lockExclusive,
@@ -117,7 +165,7 @@ pub fn refreshAccountWith(
     allocator: std.mem.Allocator,
     codex_home: []const u8,
     account_key: []const u8,
-    force: bool,
+    policy: Policy,
     now: i64,
     requester: anytype,
     locker: anytype,
@@ -137,19 +185,57 @@ pub fn refreshAccountWith(
 
     const state_path = try refreshStatePath(allocator, codex_home, account_key);
     defer allocator.free(state_path);
-    if (try recoverState(allocator, codex_home, account_key, snapshot_path, state_path)) return .reused;
+    const recovered = recoverState(allocator, codex_home, account_key, snapshot_path, state_path);
+    // Activation takes this account's lock first, so an inactive account cannot
+    // become active through this tool while its refresh token is being spent.
+    if (try activeAuthMatchesAccount(allocator, codex_home, account_key)) {
+        _ = recovered catch |err| switch (err) {
+            error.RefreshUncertain => {},
+            else => return err,
+        };
+        return .native;
+    }
     const before = try readFile(allocator, snapshot_path);
     defer allocator.free(before);
-    if (!std.mem.eql(u8, observed, before)) return .reused;
-    if (!force and !shouldRefreshAuthData(allocator, before, now)) return .fresh;
+    const usable = !shouldRefreshAuthData(allocator, before, now, refresh_window_seconds);
+    const reused = recovered catch |err| switch (err) {
+        error.RefreshUncertain => if (policy == .activation and usable) return .fresh else return err,
+        else => return err,
+    };
+    if (reused or !std.mem.eql(u8, observed, before)) return .reused;
+    switch (policy) {
+        .proactive => if (!shouldRefreshAuthData(allocator, before, now, proactive_window_seconds)) return .fresh,
+        .activation => if (usable) return .fresh,
+        .rejected => {},
+    }
 
     const source_hash = try refreshHash(allocator, before);
+    const retry_path = try accountStatePath(allocator, codex_home, account_key, "refresh-retry");
+    defer allocator.free(retry_path);
+    if (pendingRetry(allocator, retry_path, &source_hash, now)) |failure| {
+        // A user's switch does not wait for a connection retry, but asking again
+        // for a rejected login cannot succeed.
+        if (policy != .activation or failure == error.RefreshLoginRequired) return failure;
+    }
     // A pending marker survives an ambiguous response or a crash after the POST.
     // Reusing that credential automatically could spend the same token twice.
     try saveState(allocator, state_path, .{ .source_refresh_hash = &source_hash });
     const updated = requestAndApply(allocator, before, now, requester) catch |err| {
         switch (err) {
-            error.RefreshLoginRequired, error.CurlRequired, error.MissingRefreshToken, error.MissingTokens => try clearState(state_path),
+            // The request was never sent or the server answered it without
+            // issuing tokens. Neither leaves the refresh token in doubt.
+            error.RefreshLoginRequired, error.RefreshProtocolFailure, error.RefreshTransient => {
+                try clearState(state_path);
+                const delay = if (err == error.RefreshLoginRequired)
+                    retry_login_seconds
+                else if (usable) retry_usable_seconds else retry_expired_seconds;
+                saveRetry(allocator, retry_path, .{
+                    .source_refresh_hash = &source_hash,
+                    .failure = @errorName(err),
+                    .retry_at = now +| delay,
+                });
+            },
+            error.CurlRequired, error.MissingRefreshToken, error.MissingTokens => try clearState(state_path),
             else => {},
         }
         return err;
@@ -179,6 +265,7 @@ pub fn refreshAccountWith(
     };
     if (storage_failed) return error.RefreshPersistence;
     try clearState(state_path);
+    clearState(retry_path) catch {};
     return .refreshed;
 }
 
@@ -233,16 +320,50 @@ pub fn acquireActivationLock(allocator: std.mem.Allocator, codex_home: []const u
     defer allocator.free(snapshot);
     const state = try refreshStatePath(allocator, codex_home, account_key);
     defer allocator.free(state);
-    _ = try recoverState(allocator, codex_home, account_key, snapshot, state);
+    _ = recoverState(allocator, codex_home, account_key, snapshot, state) catch |err| switch (err) {
+        // The access token still works. Native Codex settles the refresh token
+        // when it expires, with a new login as the worst case either way.
+        error.RefreshUncertain => if (!storedToken(allocator, codex_home, account_key).usable) return err,
+        else => return err,
+    };
     return file;
 }
 
 fn refreshStatePath(allocator: std.mem.Allocator, codex_home: []const u8, account_key: []const u8) ![]u8 {
+    return accountStatePath(allocator, codex_home, account_key, "refresh-state");
+}
+
+fn accountStatePath(allocator: std.mem.Allocator, codex_home: []const u8, account_key: []const u8, kind: []const u8) ![]u8 {
     const key = try registry.accountFileKey(allocator, account_key);
     defer allocator.free(key);
-    const name = try std.fmt.allocPrint(allocator, "{s}.refresh-state.json", .{key});
+    const name = try std.fmt.allocPrint(allocator, "{s}.{s}.json", .{ key, kind });
     defer allocator.free(name);
     return std.fs.path.join(allocator, &.{ codex_home, "accounts", name });
+}
+
+const RetryFailure = error{ RefreshLoginRequired, RefreshProtocolFailure, RefreshTransient };
+
+/// The failure recorded for this exact credential while its retry delay runs.
+fn pendingRetry(allocator: std.mem.Allocator, path: []const u8, source_hash: []const u8, now: i64) ?RetryFailure {
+    const data = readFile(allocator, path) catch return null;
+    defer allocator.free(data);
+    const parsed = std.json.parseFromSlice(RetryState, allocator, data, .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+    const state = parsed.value;
+    if (!std.mem.eql(u8, state.source_refresh_hash, source_hash)) return null;
+    // A clock moved backwards must not extend the delay beyond its maximum.
+    if (state.retry_at <= now or state.retry_at > now +| retry_login_seconds) return null;
+    inline for (.{ error.RefreshLoginRequired, error.RefreshProtocolFailure }) |failure| {
+        if (std.mem.eql(u8, state.failure, @errorName(failure))) return failure;
+    }
+    return error.RefreshTransient;
+}
+
+fn saveRetry(allocator: std.mem.Allocator, path: []const u8, state: RetryState) void {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    std.json.Stringify.value(state, .{}, &out.writer) catch return;
+    sensitive_file.writeAtomic(path, out.written()) catch {};
 }
 
 fn refreshHash(allocator: std.mem.Allocator, data: []const u8) ![64]u8 {
@@ -355,12 +476,14 @@ fn requestAndApply(allocator: std.mem.Allocator, data: []const u8, now: i64, req
     defer request_writer.deinit();
     try std.json.Stringify.value(.{ .client_id = client_id, .grant_type = "refresh_token", .refresh_token = refresh_token }, .{}, &request_writer.writer);
     const response = requester(allocator, token_endpoint, request_writer.written()) catch |err| switch (err) {
+        error.RequestNotSent => return error.RefreshTransient,
         error.TimedOut, error.RequestFailed => return error.RefreshUncertain,
         else => return err,
     };
     defer allocator.free(response.body);
-    if (response.status_code == null or response.status_code.? < 200 or response.status_code.? >= 300) {
-        return switch (classifyFailure(response.status_code, response.body)) {
+    const status = response.status_code orelse return error.RefreshUncertain;
+    if (status < 200 or status >= 300) {
+        return switch (classifyFailure(status, response.body)) {
             .permanent => error.RefreshLoginRequired,
             .protocol => error.RefreshProtocolFailure,
             .transient => error.RefreshTransient,

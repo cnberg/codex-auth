@@ -58,8 +58,8 @@ test "OAuth refresh policy uses the five minute access token window" {
     defer allocator.free(fresh);
     const near_expiry = try authWithExp(allocator, 10_300);
     defer allocator.free(near_expiry);
-    try std.testing.expect(!refresh.shouldRefreshAuthData(allocator, fresh, 10_000));
-    try std.testing.expect(refresh.shouldRefreshAuthData(allocator, near_expiry, 10_000));
+    try std.testing.expect(!refresh.shouldRefreshAuthData(allocator, fresh, 10_000, refresh.refresh_window_seconds));
+    try std.testing.expect(refresh.shouldRefreshAuthData(allocator, near_expiry, 10_000, refresh.refresh_window_seconds));
 }
 
 test "OAuth refresh policy falls back to eight day last refresh only for undecodable tokens" {
@@ -67,13 +67,13 @@ test "OAuth refresh policy falls back to eight day last refresh only for undecod
     const old = "{\"tokens\":{\"access_token\":\"invalid\"},\"last_refresh\":\"2026-08-01T00:00:00Z\"}";
     const recent = "{\"tokens\":{\"access_token\":\"invalid\"},\"last_refresh\":\"2026-08-08T23:59:59Z\"}";
     const now: i64 = 1_786_233_600;
-    try std.testing.expect(refresh.shouldRefreshAuthData(allocator, old, now));
-    try std.testing.expect(!refresh.shouldRefreshAuthData(allocator, recent, now));
+    try std.testing.expect(refresh.shouldRefreshAuthData(allocator, old, now, refresh.refresh_window_seconds));
+    try std.testing.expect(!refresh.shouldRefreshAuthData(allocator, recent, now, refresh.refresh_window_seconds));
 }
 
 test "OAuth refresh fallback accepts native fractional second timestamps" {
     const data = "{\"tokens\":{\"access_token\":\"opaque\"},\"last_refresh\":\"2026-08-08T23:59:59.029922Z\"}";
-    try std.testing.expect(!refresh.shouldRefreshAuthData(std.testing.allocator, data, 1_786_233_600));
+    try std.testing.expect(!refresh.shouldRefreshAuthData(std.testing.allocator, data, 1_786_233_600, refresh.refresh_window_seconds));
 }
 
 test "OAuth refresh failure classification accepts supported payload shapes" {
@@ -161,7 +161,7 @@ test "concurrent refresh callers collapse refresh token rotation to one request"
                 std.heap.smp_allocator,
                 home,
                 "acct",
-                false,
+                .proactive,
                 1,
                 ConcurrentRequester.request,
                 lockExclusive,
@@ -185,7 +185,7 @@ test "unsupported file locking fails closed before token transport" {
     try registryTestSnapshot(allocator, codex_home, "acct");
     try std.testing.expectError(
         error.RefreshLockUnsupported,
-        refresh.refreshAccountWith(allocator, codex_home, "acct", true, 1, unexpectedRequest, unsupportedLock),
+        refresh.refreshAccountWith(allocator, codex_home, "acct", .rejected, 1, unexpectedRequest, unsupportedLock),
     );
 }
 
@@ -197,8 +197,8 @@ test "ambiguous refresh results survive a new caller without reusing the refresh
     defer allocator.free(home);
     try registryTestSnapshot(allocator, home, "acct");
     TimedOutRequester.calls = 0;
-    try std.testing.expectError(error.RefreshUncertain, refresh.refreshAccountWith(allocator, home, "acct", false, 1, TimedOutRequester.request, lockExclusive));
-    try std.testing.expectError(error.RefreshUncertain, refresh.refreshAccountWith(allocator, home, "acct", true, 1, TimedOutRequester.request, lockExclusive));
+    try std.testing.expectError(error.RefreshUncertain, refresh.refreshAccountWith(allocator, home, "acct", .proactive, 1, TimedOutRequester.request, lockExclusive));
+    try std.testing.expectError(error.RefreshUncertain, refresh.refreshAccountWith(allocator, home, "acct", .rejected, 1, TimedOutRequester.request, lockExclusive));
     // Even a local-only activation must not restore a possibly spent token.
     try std.testing.expectError(error.RefreshUncertain, refresh.acquireActivationLock(allocator, home, "acct"));
     try std.testing.expectEqual(@as(usize, 1), TimedOutRequester.calls);
@@ -224,7 +224,7 @@ test "a journaled refresh response is recovered without another token request" {
         .auth = recovered,
     }, .{}, &out.writer);
     try sensitive_file.writeAtomic(state_path, out.written());
-    try std.testing.expectEqual(refresh.Outcome.reused, try refresh.refreshAccountWith(allocator, home, "acct", true, 1, unexpectedRequest, lockExclusive));
+    try std.testing.expectEqual(refresh.Outcome.reused, try refresh.refreshAccountWith(allocator, home, "acct", .rejected, 1, unexpectedRequest, lockExclusive));
     const snapshot_path = try registry.accountAuthPath(allocator, home, "acct");
     defer allocator.free(snapshot_path);
     const file = try std.Io.Dir.cwd().openFile(app_runtime.io(), snapshot_path, .{});
