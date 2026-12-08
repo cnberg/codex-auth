@@ -348,20 +348,35 @@ class Maintainer:
             revision = self.merge_upstream(base, upstream)
             self.status("updated", revision=revision, upstream_revision=upstream)
             return
-        if not self.installed(base):
-            self.require_main_ci(base)
-            with self.worktree(base) as checkout:
-                build_dir = self.validate(checkout)
-                try:
-                    self.install(base, build_dir)
-                finally:
-                    shutil.rmtree(build_dir)
+        self.install_main(base)
         self.status("up_to_date", revision=base, upstream_revision=upstream)
+
+    def install_main(self, base):
+        if self.installed(base):
+            return
+        self.require_main_ci(base)
+        with self.worktree(base) as checkout:
+            build_dir = self.validate(checkout)
+            try:
+                self.install(base, build_dir)
+            finally:
+                shutil.rmtree(build_dir)
+
+    def run_install(self):
+        """Install fork main as it is; a pending upstream merge does not block it."""
+        self.ensure_checkout()
+        self.git("fetch", "--no-tags", "origin", "main")
+        base = self.git("rev-parse", "origin/main")
+        if not self.contains("HEAD", base):
+            raise MaintenanceError("Local main has diverged; no reset was attempted")
+        self.git("merge", "--ff-only", "origin/main")
+        self.install_main(base)
+        self.status("installed", revision=base)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("run", "check", "status"))
+    parser.add_argument("action", choices=("run", "check", "install", "status"))
     parser.add_argument("--config", type=Path, default=DEFAULT_STATE / "maintenance.json")
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
@@ -378,7 +393,10 @@ def main():
             print("Another maintenance run is active")
             return 0
         try:
-            maintainer.run(check_only=args.action == "check")
+            if args.action == "install":
+                maintainer.run_install()
+            else:
+                maintainer.run(check_only=args.action == "check")
         except (MaintenanceError, OSError, ValueError, subprocess.TimeoutExpired) as error:
             maintainer.status("blocked", reason=str(error))
             return 1

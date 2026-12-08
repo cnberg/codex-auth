@@ -73,7 +73,12 @@ The script records status locally and does not send messages or notifications.
 python3 ~/Developer/codex-auth/scripts/maintenance.py status
 python3 ~/Developer/codex-auth/scripts/maintenance.py check  # fetch and report only
 python3 ~/Developer/codex-auth/scripts/maintenance.py run    # synchronize and install
+python3 ~/Developer/codex-auth/scripts/maintenance.py install # install fork main only
 ```
+
+`install` applies the same exact-revision CI and isolated validation as `run`
+but leaves upstream alone. Use it for a fork fix while an upstream merge is
+pending or conflicting.
 
 Configuration is a private JSON file in the installation state directory:
 

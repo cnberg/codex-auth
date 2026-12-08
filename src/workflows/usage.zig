@@ -19,7 +19,14 @@ pub const ForegroundUsagePoolInitFn = *const fn (
     allocator: std.mem.Allocator,
     n_jobs: usize,
 ) anyerror!void;
+/// Renewal state of the stored credential, separate from the usage request.
+pub const CredentialStatus = struct {
+    expires_at: ?i64 = null,
+    refresh_error: ?[]const u8 = null,
+};
+
 const ForegroundUsageWorkerResult = struct {
+    credential: CredentialStatus = .{},
     requested: bool = false,
     status_code: ?u16 = null,
     error_code: ?usage_api.ResponseErrorCode = null,
@@ -56,6 +63,7 @@ pub const ForegroundUsageOutcome = struct {
     error_code: ?usage_api.ResponseErrorCode = null,
     missing_auth: bool = false,
     error_name: ?[]const u8 = null,
+    credential: CredentialStatus = .{},
     received_snapshot: bool = false,
     updated: bool = false,
     unchanged: bool = false,
@@ -358,6 +366,9 @@ pub fn refreshForegroundUsageForDisplayWithApiFetchersWithPoolInitUsingApiEnable
     const may_force_refresh = try allocator.alloc(bool, reg.accounts.items.len);
     defer allocator.free(may_force_refresh);
     @memset(may_force_refresh, false);
+    const credentials = try allocator.alloc(CredentialStatus, reg.accounts.items.len);
+    defer allocator.free(credentials);
+    @memset(credentials, .{});
 
     if (batch_fetcher) |fetch_batch| batch_fetch: {
         var auth_path_arena_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
@@ -373,10 +384,13 @@ pub fn refreshForegroundUsageForDisplayWithApiFetchersWithPoolInitUsingApiEnable
                 if (!std.mem.eql(u8, account.account_key, key)) continue;
             }
             if (skipsChatGptUsage(&account)) continue;
-            may_force_refresh[idx] = prepareUsageAuth(allocator, codex_home, account.account_key) catch |err| {
-                worker_results[idx] = .{ .requested = true, .error_name = @errorName(err) };
+            const prepared = try prepareUsageAuth(allocator, codex_home, account.account_key);
+            credentials[idx] = prepared.credential;
+            may_force_refresh[idx] = prepared.may_force_refresh;
+            if (prepared.blocking_error) |error_name| {
+                worker_results[idx] = .{ .requested = true, .error_name = error_name };
                 continue;
-            };
+            }
             try fetch_account_indices.append(auth_path_arena, idx);
         }
         if (fetch_account_indices.items.len == 0) break :batch_fetch;
@@ -416,7 +430,7 @@ pub fn refreshForegroundUsageForDisplayWithApiFetchersWithPoolInitUsingApiEnable
             {
                 const account = &reg.accounts.items[idx];
                 const refreshed: ?oauth_refresh.Outcome = refresh_attempt: {
-                    break :refresh_attempt oauth_refresh.refreshAccount(allocator, codex_home, account.account_key, true) catch |err| switch (err) {
+                    break :refresh_attempt oauth_refresh.refreshAccount(allocator, codex_home, account.account_key, .rejected) catch |err| switch (err) {
                         error.OutOfMemory => return err,
                         else => {
                             batch_result.error_name = @errorName(err);
@@ -491,6 +505,7 @@ pub fn refreshForegroundUsageForDisplayWithApiFetchersWithPoolInitUsingApiEnable
             .error_code = worker_result.error_code,
             .missing_auth = worker_result.missing_auth,
             .error_name = worker_result.error_name,
+            .credential = if (batch_fetcher != null) credentials[idx] else worker_result.credential,
             .received_snapshot = worker_result.snapshot != null,
         };
         state.attempted += 1;
@@ -667,14 +682,29 @@ fn runForegroundUsageRefreshWorkersSerially(
     }
 }
 
+const PreparedUsageAuth = struct {
+    may_force_refresh: bool = false,
+    blocking_error: ?[]const u8 = null,
+    credential: CredentialStatus = .{},
+};
+
 // Only a fresh local snapshot allows a later forced refresh. An attempted or
 // reused refresh has already spent this invocation's single token request.
-fn prepareUsageAuth(allocator: std.mem.Allocator, codex_home: []const u8, account_key: []const u8) !bool {
-    const outcome = oauth_refresh.refreshAccount(allocator, codex_home, account_key, false) catch |err| switch (err) {
-        error.MissingRefreshToken, error.MissingTokens, error.FileNotFound, error.RefreshTransient, error.TimedOut, error.RequestFailed, error.CurlRequired => return false,
-        else => return err,
-    };
-    return outcome == .fresh;
+fn prepareUsageAuth(allocator: std.mem.Allocator, codex_home: []const u8, account_key: []const u8) !PreparedUsageAuth {
+    var prepared: PreparedUsageAuth = .{};
+    if (oauth_refresh.refreshAccount(allocator, codex_home, account_key, .proactive)) |outcome| {
+        prepared.may_force_refresh = outcome == .fresh;
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.MissingRefreshToken, error.MissingTokens, error.FileNotFound, error.CurlRequired => {},
+        else => prepared.credential.refresh_error = @errorName(err),
+    }
+    const token = oauth_refresh.storedToken(allocator, codex_home, account_key);
+    prepared.credential.expires_at = token.expires_at;
+    // Renewal starts days early: a failed one must not hide usage that the
+    // current access token can still read.
+    if (!token.usable) prepared.blocking_error = prepared.credential.refresh_error;
+    return prepared;
 }
 
 fn foregroundUsageRefreshWorker(
@@ -702,10 +732,16 @@ fn foregroundUsageRefreshWorker(
     };
 
     const account_key = reg.accounts.items[account_idx].account_key;
-    const may_force_refresh = prepareUsageAuth(arena, codex_home, account_key) catch |err| {
+    const prepared = prepareUsageAuth(arena, codex_home, account_key) catch |err| {
         results[account_idx] = .{ .requested = true, .error_name = @errorName(err) };
         return;
     };
+    const may_force_refresh = prepared.may_force_refresh;
+    defer results[account_idx].credential = prepared.credential;
+    if (prepared.blocking_error) |error_name| {
+        results[account_idx] = .{ .requested = true, .error_name = error_name };
+        return;
+    }
 
     var fetch_result = usage_fetcher(arena, auth_path) catch |err| {
         results[account_idx] = .{ .requested = true, .error_name = @errorName(err) };
@@ -714,7 +750,7 @@ fn foregroundUsageRefreshWorker(
     if (may_force_refresh and fetch_result.status_code == 401 and fetch_result.error_code != null and
         std.mem.eql(u8, fetch_result.error_code.?.text(), "token_expired"))
     {
-        _ = oauth_refresh.refreshAccount(arena, codex_home, account_key, true) catch |err| {
+        _ = oauth_refresh.refreshAccount(arena, codex_home, account_key, .rejected) catch |err| {
             results[account_idx] = .{ .requested = true, .error_name = @errorName(err) };
             return;
         };

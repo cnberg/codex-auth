@@ -28,6 +28,16 @@ test "POST JSON keeps sensitive body out of argv and carries it through stdin co
     try std.testing.expect(std.mem.indexOf(u8, invocation.stdin_config.items, "refresh_token") != null);
 }
 
+test "only an unfinished TLS handshake proves a POST was not sent" {
+    const endpoint = "https://auth.example/token";
+    try std.testing.expect(http.tlsHandshakeNeverCompleted(endpoint, "curl: (28) timed out\n\nappconnect=0.000000\n"));
+    try std.testing.expect(http.tlsHandshakeNeverCompleted(endpoint, "\r\nappconnect=0,000000\r\n"));
+    for ([_][]const u8{ "", "curl: (28) timed out\n", "\nappconnect=\n", "\nappconnect=0.412000\n", "\nappconnect=%{time_appconnect}\n" }) |stderr| {
+        try std.testing.expect(!http.tlsHandshakeNeverCompleted(endpoint, stderr));
+    }
+    try std.testing.expect(!http.tlsHandshakeNeverCompleted("http://auth.example/token", "\nappconnect=0.000000\n"));
+}
+
 test "batch child output limit scales with request count" {
     try std.testing.expectEqual(default_max_output_bytes, computeBatchChildOutputLimitBytes(1));
     try std.testing.expectEqual(default_max_output_bytes * 2, computeBatchChildOutputLimitBytes(2));

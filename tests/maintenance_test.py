@@ -125,6 +125,25 @@ class MaintenanceTests(unittest.TestCase):
                 self.job.require_main_ci("synthetic-commit")
         self.assertTrue(self.entry.is_symlink())
 
+    def test_install_action_uses_fork_main_without_merging_upstream(self):
+        base = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/main", base)
+        self.git("checkout", "-b", "ahead")
+        (self.repo / "program").write_text("upstream\n")
+        self.git("commit", "-am", "upstream change")
+        self.git("update-ref", "refs/remotes/upstream/main", "HEAD")
+        self.git("checkout", "main")
+        real_git = self.job.git
+        def offline_git(*args, **kwargs):
+            return "" if args[0] == "fetch" else real_git(*args, **kwargs)
+        with patch.object(self.job, "git", side_effect=offline_git), \
+             patch.object(self.job, "merge_upstream") as merge, \
+             patch.object(self.job, "install_main") as install:
+            self.job.run_install()
+        install.assert_called_once_with(base)
+        merge.assert_not_called()
+        self.assertEqual(self.git("rev-parse", "HEAD"), base)
+
     def test_unknown_entry_point_is_never_overwritten(self):
         revision = self.git("rev-parse", "HEAD")
         self.entry.unlink()

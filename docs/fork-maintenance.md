@@ -17,6 +17,8 @@ The currently adopted upstream commit is in [upstream-state.json](upstream-state
 - Starting upstream revision: `05d50bc4b613d36e2799e381a2640050766b679e`.
 - OAuth refresh foundation: upstream [PR #156](https://github.com/Loongphy/codex-auth/pull/156),
   commits `6e339df` and `0808c30`, retained with their original author attribution.
+  Upstream closed it on 2026-11-14 and leaves renewal to native Codex, so this
+  behavior stays fork-specific.
 - Fork fixes live in separate commits so upstream adoption can remove local
   changes individually. Public fork history is advanced with merges, not rewritten.
 
@@ -25,12 +27,23 @@ The fork maintains these behaviors:
 - JSON mutation uses the allocator that owns the parsed JSON objects. Successful
   refresh responses require a nonempty access token; omitted optional tokens
   and unknown auth fields are preserved.
+- The active account is never refreshed here. Native Codex is its only redeemer,
+  because the two programs share no lock around the token request. Its usage
+  reads report `token_expired` until Codex renews it.
+- A stored account is renewed once its access token has less than five days left.
+  Failed renewals are retried hourly (every ten minutes once the token is
+  unusable, daily when the server demands a login). While the token is valid,
+  usage stays readable and the account can be activated, whatever the renewal
+  result. `credential_refresh_error` in `list --json` reports the problem.
 - Usage refresh sends at most one token request per account per invocation.
   Concurrent callers replay usage after either caller refreshes the snapshot.
-- A token request first records a private per-account refresh state. A timeout,
-  interrupted process, or other ambiguous result leaves that state in place.
-  Later invocations report `RefreshUncertain` instead of automatically spending
-  the same refresh token again. A user-supplied replacement credential clears
+- A token request first records a private per-account refresh state. An answer
+  without tokens, or curl's report that the TLS handshake never completed,
+  settles it: the refresh token is still unspent and may be retried. A lost
+  response, interrupted process, or other ambiguous result leaves that state in
+  place. Later invocations report `RefreshUncertain` instead of automatically
+  spending the same refresh token again. Token requests allow 5 seconds to
+  connect and 20 seconds in total, and do not follow redirects. A user-supplied replacement credential clears
   an obsolete state when its refresh-token fingerprint differs.
 - A successful response is journaled before publishing credentials. Partial
   storage failures report `RefreshPersistence` and block account activation.
@@ -39,6 +52,9 @@ The fork maintains these behaviors:
   use atomic replacement; the journal handles interruption between the writes.
 - Usage transport errors remain errors in JSON, rather than becoming `no_data`.
   Session timestamps and auth freshness share one fractional-second UTC parser.
+
+`accounts/<account-file-key>.refresh-retry.json` holds only a retry time and the
+last failure for one credential fingerprint. Deleting it is safe.
 
 Refresh-state files are named `accounts/<account-file-key>.refresh-state.json`.
 They use the same private permissions as credentials and may contain a successful

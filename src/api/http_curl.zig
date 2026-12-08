@@ -15,6 +15,7 @@ const user_agent = types.user_agent;
 const runChildCaptureWithInputAndOutputLimit = child.runChildCaptureWithInputAndOutputLimit;
 const resolveCurlExecutableForLaunchAlloc = executable.resolveCurlExecutableForLaunchAlloc;
 const curl_timeout_exit_code = 28;
+const handshake_marker = "appconnect=";
 
 const LockedAllocator = struct {
     allocator: std.mem.Allocator,
@@ -93,6 +94,8 @@ pub fn runBearerGetJsonCommand(
     return runCurlBearerGetJsonCommand(allocator, endpoint, access_token);
 }
 
+/// `error.RequestNotSent` proves that no request body left this machine: curl
+/// reported that the TLS handshake never completed. Other failures are ambiguous.
 pub fn runPostJsonCommand(
     allocator: std.mem.Allocator,
     endpoint: []const u8,
@@ -108,7 +111,7 @@ pub fn runPostJsonCommand(
         allocator,
         invocation.argv.items,
         invocation.stdin_config.items,
-        child_process_timeout_ms_value,
+        types.token_child_process_timeout_ms_value,
         null,
         default_max_output_bytes,
     ) catch |err| switch (err) {
@@ -120,6 +123,7 @@ pub fn runPostJsonCommand(
     if (result.timed_out) return error.TimedOut;
     switch (result.term) {
         .exited => |code| if (code != 0) {
+            if (tlsHandshakeNeverCompleted(endpoint, result.stderr)) return error.RequestNotSent;
             if (code == curl_timeout_exit_code) return error.TimedOut;
             return error.RequestFailed;
         },
@@ -127,6 +131,19 @@ pub fn runPostJsonCommand(
     }
     const parsed = try parseCurlHttpOutput(allocator, result.stdout);
     return .{ .body = parsed.body, .status_code = parsed.status_code };
+}
+
+pub fn tlsHandshakeNeverCompleted(endpoint: []const u8, stderr: []const u8) bool {
+    if (!std.mem.startsWith(u8, endpoint, "https://")) return false;
+    const marker = std.mem.lastIndexOf(u8, stderr, "\n" ++ handshake_marker) orelse return false;
+    const value = std.mem.trim(u8, stderr[marker + 1 + handshake_marker.len ..], " \r\n");
+    if (value.len == 0 or value[0] != '0') return false;
+    for (value) |byte| switch (byte) {
+        // Some locales print a decimal comma.
+        '0', '.', ',' => {},
+        else => return false,
+    };
+    return true;
 }
 
 pub const CurlPostInvocation = struct {
@@ -149,6 +166,17 @@ pub fn buildPostJsonInvocation(
     var invocation: CurlPostInvocation = .{ .argv = .empty, .stdin_config = .empty };
     errdefer invocation.deinit(allocator);
     try appendCurlBaseArgs(allocator, &invocation.argv, curl_executable);
+    // Later options override the shared ones. A redirect must neither resend the
+    // credential nor reset the handshake time that proves it was not sent.
+    try invocation.argv.appendSlice(allocator, &.{
+        "--no-location",
+        "--connect-timeout",
+        request_timeout_secs,
+        "--max-time",
+        types.token_request_timeout_secs,
+        "--write-out",
+        "\n%{http_code}%{stderr}\n" ++ handshake_marker ++ "%{time_appconnect}\n",
+    });
     try appendCurlConfigLine(allocator, &invocation.stdin_config, "url", endpoint);
     try appendCurlConfigLine(allocator, &invocation.stdin_config, "request", "POST");
     try appendCurlConfigLine(allocator, &invocation.stdin_config, "header", "Content-Type: application/json");

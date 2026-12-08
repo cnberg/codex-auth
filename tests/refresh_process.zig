@@ -34,7 +34,7 @@ pub fn main(init: std.process.Init) !void {
         init.gpa,
         args[1],
         "acct",
-        false,
+        .proactive,
         1,
         request,
         lockExclusive,
