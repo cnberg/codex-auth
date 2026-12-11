@@ -35,6 +35,10 @@ The fork maintains these behaviors:
   unusable, daily when the server demands a login). While the token is valid,
   usage stays readable and the account can be activated, whatever the renewal
   result. `credential_refresh_error` in `list --json` reports the problem.
+- If the usage API rejects that stored access token with `token_expired` or
+  `token_revoked` while the local expiry is still in the future, the same
+  invocation refreshes once and reads usage again. Any other rejection leaves
+  the refresh token unspent. The active account is still never refreshed here.
 - Usage refresh sends at most one token request per account per invocation.
   Concurrent callers replay usage after either caller refreshes the snapshot.
 - A token request first records a private per-account refresh state. An answer
