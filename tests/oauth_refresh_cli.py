@@ -56,6 +56,8 @@ if kind=='oauth':
  reply(json.loads((root/'response.json').read_text()));sys.exit(0)
 if kind=='usage':
  if mode in ('replay-failure','forced-timeout') and initial:reply({'error':{'code':'token_expired'}},401);sys.exit(0)
+ if mode=='revoked' and initial:reply({'error':{'code':'token_revoked'}},401);sys.exit(0)
+ if mode=='unknown-rejection':reply({'error':{'code':'unauthorized'}},401);sys.exit(0)
  if mode=='replay-failure':sys.exit(7)
  if mode=='concurrent' and initial:
   deadline=time.monotonic()+5
@@ -343,6 +345,24 @@ class RefreshCliTests(unittest.TestCase):
         self.env["REFRESH_TEST_MODE"] = "success"
         self.assertIsNone(self.account()["credential_refresh_error"])
         self.assertEqual(self.refresh_token(), "synthetic-rotated")
+
+    def test_revoked_access_token_is_refreshed_once(self):
+        self.seed(fresh=True)
+        self.env["REFRESH_TEST_MODE"] = "revoked"
+        account = self.account()
+        self.assertEqual(account["usage"]["refresh"]["status"], "ok")
+        self.assertIsNone(account["credential_refresh_error"])
+        self.assertEqual(self.refresh_token(), "synthetic-rotated")
+        self.assertEqual(len(self.events("oauth")), 1)
+        self.assertEqual([event["initial"] for event in self.events("usage")], [True, False])
+
+    def test_unknown_usage_rejection_does_not_spend_the_refresh_token(self):
+        self.seed(fresh=True)
+        self.env["REFRESH_TEST_MODE"] = "unknown-rejection"
+        refresh = self.account()["usage"]["refresh"]
+        self.assertEqual((refresh["http_status"], refresh["error_code"]), (401, "unauthorized"))
+        self.assertEqual(self.refresh_token(), "synthetic-old")
+        self.assertEqual(len(self.events("oauth")), 0)
 
     def test_active_account_is_left_to_native_codex(self):
         for lifetime in (4 * 86400, -60):

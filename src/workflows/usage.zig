@@ -425,8 +425,7 @@ pub fn refreshForegroundUsageForDisplayWithApiFetchersWithPoolInitUsingApiEnable
 
         for (batch_results, 0..) |*batch_result, fetch_idx| {
             const idx = fetch_account_indices.items[fetch_idx];
-            if (may_force_refresh[idx] and batch_result.status_code == 401 and batch_result.error_code != null and
-                std.mem.eql(u8, batch_result.error_code.?.text(), "token_expired"))
+            if (may_force_refresh[idx] and accessTokenRejected(batch_result.status_code, batch_result.error_code))
             {
                 const account = &reg.accounts.items[idx];
                 const refreshed: ?oauth_refresh.Outcome = refresh_attempt: {
@@ -688,6 +687,14 @@ const PreparedUsageAuth = struct {
     credential: CredentialStatus = .{},
 };
 
+// A stored access token can be rejected while its local expiry is still in the
+// future. Only these codes spend the one forced refresh; other 401s do not.
+fn accessTokenRejected(status_code: ?u16, error_code: ?usage_api.ResponseErrorCode) bool {
+    if (status_code != 401) return false;
+    const code = (error_code orelse return false).text();
+    return std.mem.eql(u8, code, "token_expired") or std.mem.eql(u8, code, "token_revoked");
+}
+
 // Only a fresh local snapshot allows a later forced refresh. An attempted or
 // reused refresh has already spent this invocation's single token request.
 fn prepareUsageAuth(allocator: std.mem.Allocator, codex_home: []const u8, account_key: []const u8) !PreparedUsageAuth {
@@ -747,8 +754,7 @@ fn foregroundUsageRefreshWorker(
         results[account_idx] = .{ .requested = true, .error_name = @errorName(err) };
         return;
     };
-    if (may_force_refresh and fetch_result.status_code == 401 and fetch_result.error_code != null and
-        std.mem.eql(u8, fetch_result.error_code.?.text(), "token_expired"))
+    if (may_force_refresh and accessTokenRejected(fetch_result.status_code, fetch_result.error_code))
     {
         _ = oauth_refresh.refreshAccount(arena, codex_home, account_key, .rejected) catch |err| {
             results[account_idx] = .{ .requested = true, .error_name = @errorName(err) };
